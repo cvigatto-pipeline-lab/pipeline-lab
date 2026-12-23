@@ -1,0 +1,126 @@
+# Laboratório CSF-692: mesma estrutura do pipeline.yml do plano.
+# Os passos do Salesforce são simulados (echo/sleep). Nada aqui fala com org.
+name: pipeline
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [uat, main]
+  merge_group:
+    types: [checks_requested]
+
+concurrency:
+  group: pipeline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  changes:
+    if: github.event_name == 'merge_group' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    outputs:
+      vlocity: ${{ steps.d.outputs.vlocity }}
+      core: ${{ steps.d.outputs.core }}
+      deletions: ${{ steps.d.outputs.deletions }}
+      target: ${{ steps.d.outputs.target }}
+      pr: ${{ steps.d.outputs.pr }}
+      run_tests: ${{ steps.d.outputs.run_tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          MG_REF: ${{ github.event.merge_group.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$EVENT" = merge_group ]; then
+            FROM=$MG_BASE; TO=$MG_HEAD; TARGET=${MG_REF#refs/heads/}
+            PR=$(sed -E 's#.*/pr-([0-9]+)-.*#\1#' <<<"$GITHUB_REF")
+          else
+            FROM=$(git rev-parse HEAD~1); TO=$(git rev-parse HEAD); TARGET=$PR_BASE; PR=$PR_NUM
+          fi
+          git diff --name-status --no-renames "$FROM" "$TO" > delta.txt
+          LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | tr '\n' ' ')
+          grep -q $'\tvlocity/' delta.txt && V=true || V=false
+          grep -q $'\tforce-app/' delta.txt && C=true || C=false
+          DEL=$(awk '$1=="D"{print $2}' delta.txt | paste -sd, -)
+          [[ " $LABELS " == *" RUN_TESTS "* ]] && RT=true || RT=false
+          {
+            echo "vlocity=$V"; echo "core=$C"; echo "deletions=$DEL"
+            echo "target=$TARGET"; echo "pr=$PR"; echo "run_tests=$RT"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### changes ($EVENT → $TARGET, PR #$PR)"
+            echo "Delta \`${FROM:0:7}..${TO:0:7}\`"
+            echo '```'; cat delta.txt; echo '```'
+            echo "Trilhas: vlocity=$V core=$C · labels: $LABELS"
+            grep -q $'\tforce-app/main/default/\(classes\|triggers\|lwc\|aura\)/' delta.txt && echo "- Core Code"
+            grep -q $'\tforce-app/main/default/\(flows\|validationRules\|approvalProcesses\)/' delta.txt && echo "- Core Funcional"
+            grep -q $'\tbots/' delta.txt && echo "- Bot (fantasma: sobe pelo core)"
+            true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  guard-deletions:
+    needs: changes
+    if: needs.changes.outputs.deletions != ''
+    runs-on: ubuntu-latest
+    steps:
+      - env: { DEL: "${{ needs.changes.outputs.deletions }}" }
+        run: |
+          echo "Exclusões: $DEL"
+          BAD=$(tr ',' '\n' <<<"$DEL" | grep -E '^vlocity/(OmniScript|FlexCard)/' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Exclusão de OmniScript/FlexCard barrada: $BAD"; exit 1
+          fi
+
+  vlocity-check:
+    needs: changes
+    if: needs.changes.outputs.vlocity == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "SIMULADO: monta o manifest do Vlocity e mostra no resumo"
+
+  core-validate:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          TARGET: ${{ needs.changes.outputs.target }}
+          RT: ${{ needs.changes.outputs.run_tests }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+        run: |
+          if [ "$RT" = true ]; then LEVEL=RunLocalTests; SECS=90
+          elif [ "$EVENT" = pull_request ] && [ "$TARGET" = uat ]; then LEVEL=NoTestRun; SECS=5
+          else LEVEL=RunRelevantTests; SECS=20; fi
+          echo "SIMULADO: sf project deploy validate --test-level $LEVEL ($TARGET, ${SECS}s)"
+          sleep "$SECS"
+          if grep -rq BROKEN_TEST force-app; then echo "::error::Teste quebrado (BROKEN_TEST)"; exit 1; fi
+          jq -n --arg id "0Af${GITHUB_RUN_ID}" --arg sha "$SHA" --arg level "$LEVEL" \
+            '{jobId:$id, sha:$sha, testLevel:$level}' > validation.json
+          cat validation.json
+      - if: github.event_name == 'merge_group'
+        uses: actions/upload-artifact@v4
+        with: { name: validation, path: validation.json }
+
+  run-tests:
+    name: Run tests
+    needs: [changes, guard-deletions, vlocity-check, core-validate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env: { NEEDS: "${{ toJSON(needs) }}" }
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '.changes.result == "success"
+            and ([.[] | .result] | all(. == "success" or . == "skipped"))' > /dev/null
