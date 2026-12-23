@@ -99,7 +99,8 @@ jobs:
           TARGET: ${{ needs.changes.outputs.target }}
           PR: ${{ needs.changes.outputs.pr }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-        run: bash .github/lab/org-write.sh vlocity "Vlocity da PR #$PR"
+        run: |
+          bash .github/lab/org-write.sh vlocity "Vlocity da PR #$PR"
 
   deploy-core:
     needs: [changes, guard-deletions, deploy-vlocity]
