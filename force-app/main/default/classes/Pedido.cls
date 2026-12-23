@@ -1,1 +1,1 @@
-public class Pedido { /* X */ }
+public class Pedido { /* X2 */ }
