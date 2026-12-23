@@ -127,7 +127,8 @@ jobs:
           bash .github/lab/org-write.sh force-app "Core da PR #$PR ($LEVEL)"
       - name: SIMULADO sf project deploy cancel
         if: cancelled()
-        run: echo "SIMULADO: sf project deploy cancel --job-id <id salvo>"
+        run: |
+          echo "SIMULADO: sf project deploy cancel --job-id <id salvo>"
 
   run-tests:
     name: Run tests
