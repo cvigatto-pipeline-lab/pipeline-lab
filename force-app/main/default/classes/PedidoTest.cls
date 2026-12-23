@@ -1,1 +1,1 @@
-public class PedidoTest { }
+public class PedidoTest { DEPLOY_FAIL }
