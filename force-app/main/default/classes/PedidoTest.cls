@@ -1,1 +1,1 @@
-public class PedidoTest { }
+public class PedidoTest { BROKEN_TEST }
