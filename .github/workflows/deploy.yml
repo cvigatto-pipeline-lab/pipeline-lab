@@ -1,0 +1,89 @@
+# Laboratório CSF-692: mesma estrutura do deploy.yml do plano.
+# Os passos do Salesforce são simulados (echo/sleep). Nada aqui fala com org.
+name: deploy
+
+on:
+  push:
+    branches: [uat, main]
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.ref_name }}
+      BEFORE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Início
+        run: echo "- início $(date -u +%T) · tentativa ${{ github.run_attempt }} · ${GITHUB_SHA:0:7}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guarda de reexecução
+        if: github.run_attempt > 1   # na 1ª execução a fila de deploys já garante a ordem
+        run: |
+          git fetch -q origin "$BRANCH"
+          LATER=$(git diff --name-only "$GITHUB_SHA" "origin/$BRANCH")
+          MINE=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          COMMON=$(comm -12 <(sort <<<"$LATER") <(sort <<<"$MINE"))
+          if [ -n "$COMMON" ]; then
+            echo "::error::Commit posterior mexeu nos mesmos arquivos: $COMMON"
+            echo "- guarda barrou: $COMMON" >> "$GITHUB_STEP_SUMMARY"; exit 1
+          fi
+
+      - name: Delta e PR
+        id: d
+        run: |
+          git diff --name-status --no-renames "$BEFORE" "$GITHUB_SHA" > delta.txt
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty')
+          LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | tr '\n' ' ')
+          [[ " $LABELS " == *" RUN_TESTS "* ]] && RT=true || RT=false
+          grep -q $'\tvlocity/' delta.txt && V=true || V=false
+          grep -q $'\tforce-app/' delta.txt && C=true || C=false
+          echo "vlocity=$V" >> "$GITHUB_OUTPUT"; echo "core=$C" >> "$GITHUB_OUTPUT"; echo "rt=$RT" >> "$GITHUB_OUTPUT"
+          { echo "- PR #$PR · labels: $LABELS · delta \`${BEFORE:0:7}..${GITHUB_SHA:0:7}\`"
+            echo '```'; cat delta.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vlocity packDeploy
+        if: steps.d.outputs.vlocity == 'true'
+        run: |
+          echo "SIMULADO: vlocity packDeploy"
+
+      - name: Core
+        if: steps.d.outputs.core == 'true'
+        env: { RT: "${{ steps.d.outputs.rt }}" }
+        run: |
+          MODE=full
+          if [ "$BRANCH" = uat ]; then
+            RUN=$(gh run list -R "$GITHUB_REPOSITORY" -w pipeline.yml -e merge_group --commit "$GITHUB_SHA" \
+                  --status success --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$RUN" ] && gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n validation -D v 2>/dev/null \
+               && [ "$(jq -r .sha v/validation.json)" = "$GITHUB_SHA" ]; then
+              MODE="quick $(jq -r .jobId v/validation.json)"
+            fi
+          fi
+          if [ "$MODE" = full ]; then
+            [ "$RT" = true ] && SECS=240 || SECS=30
+            [ "$BRANCH" = uat ] && [ "$RT" != true ] && LEVEL=RunRelevantTests || LEVEL=$([ "$RT" = true ] && echo RunLocalTests || echo RunRelevantTests)
+            echo "SIMULADO: sf project deploy start --test-level $LEVEL (${SECS}s)"
+          else
+            SECS=10; echo "SIMULADO: sf project deploy quick --job-id ${MODE#quick }"
+          fi
+          sleep "$SECS"
+          if grep -rq DEPLOY_FAIL force-app; then echo "::error::Deploy falhou (DEPLOY_FAIL)"; exit 1; fi
+          echo "- core: $MODE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fim
+        if: always()
+        run: echo "- fim $(date -u +%T) · ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
