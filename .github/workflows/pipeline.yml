@@ -1,5 +1,7 @@
-# Laboratório CSF-692: mesma estrutura do pipeline.yml do plano.
-# Os passos do Salesforce são simulados (echo/sleep). Nada aqui fala com org.
+# Laboratório CSF-692, variante "fila faz o deploy".
+# PR: dry-run sem testes. Fila (merge_group): deploy de verdade com testes; a PR só mergeia se o deploy passar.
+# O org é simulado pelas branches org-uat e org-main: o deploy grava nelas o que subiu.
+# A variante anterior ("fila valida, push faz o deploy") está na tag variante-fila-valida.
 name: pipeline
 
 on:
@@ -28,6 +30,7 @@ jobs:
       target: ${{ steps.d.outputs.target }}
       pr: ${{ steps.d.outputs.pr }}
       run_tests: ${{ steps.d.outputs.run_tests }}
+      gap: ${{ steps.d.outputs.gap }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -47,26 +50,18 @@ jobs:
           else
             FROM=$(git rev-parse HEAD~1); TO=$(git rev-parse HEAD); TARGET=$PR_BASE; PR=$PR_NUM
           fi
-          git diff --name-status --no-renames "$FROM" "$TO" > delta.txt
+          git diff --name-status --no-renames "$FROM" "$TO" | tee delta.txt
           LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | tr '\n' ' ')
           grep -q $'\tvlocity/' delta.txt && V=true || V=false
           grep -q $'\tforce-app/' delta.txt && C=true || C=false
           DEL=$(awk '$1=="D"{print $2}' delta.txt | paste -sd, -)
           [[ " $LABELS " == *" RUN_TESTS "* ]] && RT=true || RT=false
+          [[ " $LABELS " == *" LAB_GAP "* ]] && GAP=true || GAP=false
           {
             echo "vlocity=$V"; echo "core=$C"; echo "deletions=$DEL"
-            echo "target=$TARGET"; echo "pr=$PR"; echo "run_tests=$RT"
+            echo "target=$TARGET"; echo "pr=$PR"; echo "run_tests=$RT"; echo "gap=$GAP"
           } >> "$GITHUB_OUTPUT"
-          {
-            echo "### changes ($EVENT → $TARGET, PR #$PR)"
-            echo "Delta \`${FROM:0:7}..${TO:0:7}\`"
-            echo '```'; cat delta.txt; echo '```'
-            echo "Trilhas: vlocity=$V core=$C · labels: $LABELS"
-            grep -q $'\tforce-app/main/default/\(classes\|triggers\|lwc\|aura\)/' delta.txt && echo "- Core Code"
-            grep -q $'\tforce-app/main/default/\(flows\|validationRules\|approvalProcesses\)/' delta.txt && echo "- Core Funcional"
-            grep -q $'\tbots/' delta.txt && echo "- Bot (fantasma: sobe pelo core)"
-            true
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$EVENT → $TARGET · PR #$PR · delta ${FROM:0:7}..${TO:0:7} · vlocity=$V core=$C · labels: $LABELS"
 
   guard-deletions:
     needs: changes
@@ -75,51 +70,75 @@ jobs:
     steps:
       - env: { DEL: "${{ needs.changes.outputs.deletions }}" }
         run: |
-          echo "Exclusões: $DEL"
           BAD=$(tr ',' '\n' <<<"$DEL" | grep -E '^vlocity/(OmniScript|FlexCard)/' || true)
-          if [ -n "$BAD" ]; then
-            echo "::error::Exclusão de OmniScript/FlexCard barrada: $BAD"; exit 1
-          fi
+          if [ -n "$BAD" ]; then echo "::error::Exclusão de OmniScript/FlexCard barrada: $BAD"; exit 1; fi
 
-  vlocity-check:
+  # ---------- PR: só confere, sem testes ----------
+  pr-check:
     needs: changes
-    if: needs.changes.outputs.vlocity == 'true'
+    if: github.event_name == 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.vlocity == 'true')
     runs-on: ubuntu-latest
     steps:
       - run: |
-          echo "SIMULADO: monta o manifest do Vlocity e mostra no resumo"
+          echo "SIMULADO: manifest do Vlocity e sf project deploy validate --test-level NoTestRun"
+          sleep 5
 
-  core-validate:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
+  # ---------- Fila: deploy de verdade ----------
+  deploy-vlocity:
+    needs: [changes, guard-deletions]
+    if: >-
+      always() && github.event_name == 'merge_group' && needs.changes.outputs.vlocity == 'true'
+      && needs.changes.result == 'success' && needs.guard-deletions.result != 'failure'
     runs-on: ubuntu-latest
+    permissions: { contents: write }
     steps:
       - uses: actions/checkout@v4
-      - env:
+        with: { fetch-depth: 0 }
+      - name: SIMULADO vlocity packDeploy (grava vlocity/ no org simulado)
+        env:
           TARGET: ${{ needs.changes.outputs.target }}
+          PR: ${{ needs.changes.outputs.pr }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: bash .github/lab/org-write.sh vlocity "Vlocity da PR #$PR"
+
+  deploy-core:
+    needs: [changes, guard-deletions, deploy-vlocity]
+    if: >-
+      always() && github.event_name == 'merge_group' && needs.changes.outputs.core == 'true'
+      && needs.changes.result == 'success' && needs.guard-deletions.result != 'failure'
+      && needs.deploy-vlocity.result != 'failure' && needs.deploy-vlocity.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: SIMULADO sf project deploy start com testes
+        env:
+          TARGET: ${{ needs.changes.outputs.target }}
+          PR: ${{ needs.changes.outputs.pr }}
           RT: ${{ needs.changes.outputs.run_tests }}
-          EVENT: ${{ github.event_name }}
-          SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
-          if [ "$RT" = true ]; then LEVEL=RunLocalTests; SECS=90
-          elif [ "$EVENT" = pull_request ] && [ "$TARGET" = uat ]; then LEVEL=NoTestRun; SECS=5
-          else LEVEL=RunRelevantTests; SECS=20; fi
-          echo "SIMULADO: sf project deploy validate --test-level $LEVEL ($TARGET, ${SECS}s)"
+          [ "$RT" = true ] && { LEVEL=RunLocalTests; SECS=120; } || { LEVEL=RunRelevantTests; SECS=25; }
+          echo "SIMULADO: sf project deploy start --async --test-level $LEVEL ($TARGET, ${SECS}s)"
           sleep "$SECS"
-          if grep -rq BROKEN_TEST force-app; then echo "::error::Teste quebrado (BROKEN_TEST)"; exit 1; fi
-          jq -n --arg id "0Af${GITHUB_RUN_ID}" --arg sha "$SHA" --arg level "$LEVEL" \
-            '{jobId:$id, sha:$sha, testLevel:$level}' > validation.json
-          cat validation.json
-      - if: github.event_name == 'merge_group'
-        uses: actions/upload-artifact@v4
-        with: { name: validation, path: validation.json }
+          if grep -rq BROKEN_TEST force-app; then echo "::error::Teste quebrado (BROKEN_TEST): deploy desfeito pelo Salesforce"; exit 1; fi
+          if grep -rq DEPLOY_FAIL force-app; then echo "::error::Deploy falhou (DEPLOY_FAIL)"; exit 1; fi
+          bash .github/lab/org-write.sh force-app "Core da PR #$PR ($LEVEL)"
+      - name: SIMULADO sf project deploy cancel
+        if: cancelled()
+        run: echo "SIMULADO: sf project deploy cancel --job-id <id salvo>"
 
   run-tests:
     name: Run tests
-    needs: [changes, guard-deletions, vlocity-check, core-validate]
+    needs: [changes, guard-deletions, pr-check, deploy-vlocity, deploy-core]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - if: github.event_name == 'merge_group' && needs.changes.outputs.gap == 'true'
+        run: |
+          echo "LAB_GAP: janela de 60 s entre o fim do deploy e o merge"
+          sleep 60
       - env: { NEEDS: "${{ toJSON(needs) }}" }
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
